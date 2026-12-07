@@ -1,0 +1,21 @@
+# Local configuration and runtime state
+/settings.json
+/launch-state.json
+/logs/
+/backup/
+/startup.log
+
+# Developer and temporary files
+.vs/
+.idea/
+*.user
+*.suo
+*.pdb
+*.tmp
+*.log
+Thumbs.db
+Desktop.ini
+
+# The ready-to-run application in the repository root is intentional.
+/source/bin/
+/source/obj/
