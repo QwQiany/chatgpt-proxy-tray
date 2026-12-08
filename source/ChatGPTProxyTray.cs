@@ -16,7 +16,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("ChatGPT 独立代理托盘工具")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace ChatGPTProxyTray
 {
@@ -144,14 +144,51 @@ namespace ChatGPTProxyTray
                 !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.Machine)));
             return result;
         }
-        public static ProcessStartInfo AppStartInfo(string executable, string proxyUrl)
+        public static ProcessStartInfo AppStartInfo(string executable, string proxyUrl, bool background = false)
         {
             ProcessStartInfo info = new ProcessStartInfo(executable);
             info.UseShellExecute = false;
             info.WorkingDirectory = Path.GetDirectoryName(executable);
             info.EnvironmentVariables["HTTP_PROXY"] = proxyUrl;
             info.EnvironmentVariables["HTTPS_PROXY"] = proxyUrl;
+            // Supported by the current desktop build: avoid activating its initial window.
+            // The startup window guard below also handles builds that ignore this hint.
+            info.EnvironmentVariables["CODEX_ELECTRON_START_IN_BACKGROUND"] = background ? "1" : "0";
             return info;
+        }
+        public static Process StartApp(string executable, string proxyUrl, bool background)
+        {
+            ProcessStartInfo info = AppStartInfo(executable, proxyUrl, background);
+            return background ? Native.StartMinimized(info) : Process.Start(info);
+        }
+        public static async Task<bool> MinimizeStartupWindow(LaunchRecord record, CancellationToken cancellation)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            while (watch.Elapsed.TotalSeconds < 45 && !cancellation.IsCancellationRequested)
+            {
+                try
+                {
+                    using (Process process = Process.GetProcessById(record.Pid))
+                    {
+                        if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != record.StartTicks ||
+                            !string.Equals(process.MainModule.FileName, record.Executable, StringComparison.OrdinalIgnoreCase)) return false;
+                        process.Refresh();
+                        IntPtr handle = process.MainWindowHandle;
+                        if (handle != IntPtr.Zero && Native.IsWindowVisible(handle))
+                        {
+                            if (!Native.IsIconic(handle)) Native.ShowWindowAsync(handle, 7); // SW_SHOWMINNOACTIVE
+                            await Task.Delay(100, cancellation);
+                            if (Native.IsIconic(handle)) return true;
+                        }
+                    }
+                    await Task.Delay(100, cancellation);
+                }
+                catch (OperationCanceledException) { return false; }
+                catch (ArgumentException) { return false; }
+                catch (InvalidOperationException) { return false; }
+                catch (System.ComponentModel.Win32Exception) { return false; }
+            }
+            return false;
         }
         public static string ResolveApp()
         {
@@ -203,7 +240,7 @@ namespace ChatGPTProxyTray
         }
         public static void SetStartup(bool enabled)
         {
-            if (enabled) SetShortcut(StartupLink, "--autostart", "登录后运行代理托盘工具，等待 FlClash 就绪并打开 ChatGPT");
+            if (enabled) SetShortcut(StartupLink, "--autostart", "登录后运行代理托盘工具，等待 FlClash 就绪并最小化启动 ChatGPT");
             else if (File.Exists(StartupLink)) File.Delete(StartupLink);
         }
         public static async Task<string> CheckInternet(string proxyUrl)
@@ -301,7 +338,7 @@ namespace ChatGPTProxyTray
             proxy.ForeColor = s.Apps.Count > 0 && s.Managed == null ? Color.FromArgb(154, 95, 0) : Color.FromArgb(32, 49, 66);
             port.Text = s.PortReady ? "可连接 · " + s.ProxyUrl : "未就绪 · " + s.ProxyUrl;
             port.ForeColor = s.PortReady ? Color.FromArgb(16, 120, 103) : Color.FromArgb(174, 60, 52);
-            startup.Text = s.StartupEnabled ? "已启用 · 登录后等待代理并打开 GPT" : "未启用";
+            startup.Text = s.StartupEnabled ? "已启用 · 登录后最小化启动 GPT" : "未启用";
             globals.Text = s.GlobalProxy ? "检测到全局变量，其他应用可能受影响" : "未设置 · 本工具仅给 GPT 传入代理";
             globals.ForeColor = s.GlobalProxy ? Color.FromArgb(154, 95, 0) : Color.DimGray;
             note.Text = action;
@@ -322,6 +359,7 @@ namespace ChatGPTProxyTray
         Settings settings = Core.LoadSettings();
         Snapshot snapshot = new Snapshot { ProxyUrl = Core.Proxy(Core.LoadSettings()) };
         bool refreshing, launching, exiting, testing;
+        CancellationTokenSource startupMinimizer;
         string actionText = "关闭此窗口后继续驻留托盘。";
 
         public TrayContext(bool autostart, bool launchNow, bool show)
@@ -339,7 +377,7 @@ namespace ChatGPTProxyTray
             menu.Items.Add("查看详细状态", null, delegate { ShowStatus(); });
             menu.Items.Add("检测 OpenAI 连接", null, delegate { CheckInternet(); });
             menu.Items.Add("设置代理端口…", null, delegate { ConfigurePort(); });
-            startupItem = new ToolStripMenuItem("登录后启动工具并打开 GPT");
+            startupItem = new ToolStripMenuItem("登录后启动工具并最小化打开 GPT");
             startupItem.Click += delegate
             {
                 try { Core.SetStartup(!File.Exists(Core.StartupLink)); RefreshStatus(); }
@@ -407,6 +445,7 @@ namespace ChatGPTProxyTray
         }
         async void StartChatGpt(bool automatic)
         {
+            if (!automatic && startupMinimizer != null) startupMinimizer.Cancel();
             if (launching || exiting) return;
             launching = true;
             try
@@ -450,12 +489,13 @@ namespace ChatGPTProxyTray
                     actionText = "ChatGPT 已在等待期间启动，已保留原实例。";
                     return;
                 }
-                using (Process app = Process.Start(Core.AppStartInfo(executable, proxyUrl)))
+                using (Process app = Core.StartApp(executable, proxyUrl, automatic))
                 {
                     LaunchRecord record = new LaunchRecord { Pid = app.Id, StartTicks = app.StartTime.ToUniversalTime().Ticks, Executable = executable, ProxyUrl = proxyUrl };
                     Core.Save("launch-state.json", record);
-                    Core.Log("ChatGPT launched. PID=" + record.Pid + " proxy=" + proxyUrl);
-                    actionText = "已为 ChatGPT 设置代理并发出启动请求。";
+                    Core.Log("ChatGPT launched. PID=" + record.Pid + " proxy=" + proxyUrl + " minimized=" + automatic);
+                    actionText = automatic ? "已设置代理，正在最小化启动 ChatGPT。" : "已为 ChatGPT 设置代理并发出启动请求。";
+                    if (automatic) MinimizeNewStartup(record);
                 }
                 await Task.Delay(1500);
                 if (!exiting && (await Task.Run(() => Core.GetApps())).Count == 0)
@@ -463,6 +503,25 @@ namespace ChatGPTProxyTray
             }
             catch (Exception error) { Fail(error.Message, !automatic); }
             finally { launching = false; if (!exiting) { PaintStatus(); RefreshStatus(); } }
+        }
+        async void MinimizeNewStartup(LaunchRecord record)
+        {
+            CancellationTokenSource source = new CancellationTokenSource();
+            startupMinimizer = source;
+            try
+            {
+                bool minimized = await Core.MinimizeStartupWindow(record, source.Token);
+                if (exiting || source.IsCancellationRequested) return;
+                actionText = minimized ? "ChatGPT 已带代理最小化启动，可从托盘菜单打开。" : "ChatGPT 已发出启动请求，未确认窗口最小化；可查看当前运行状态。";
+                Core.Log("Startup window minimized=" + minimized + " PID=" + record.Pid);
+                PaintStatus();
+            }
+            catch (Exception error) { Core.Log("Startup minimization failed: " + error.Message); }
+            finally
+            {
+                if (startupMinimizer == source) startupMinimizer = null;
+                source.Dispose();
+            }
         }
         void Fail(string text, bool dialog)
         {
@@ -514,6 +573,7 @@ namespace ChatGPTProxyTray
         protected override void ExitThreadCore()
         {
             exiting = true;
+            if (startupMinimizer != null) startupMinimizer.Cancel();
             timer.Stop(); timer.Dispose();
             foreach (RegisteredWaitHandle listener in listeners) listener.Unregister(null);
             launchEvent.Dispose(); showEvent.Dispose(); quitEvent.Dispose();
@@ -528,6 +588,54 @@ namespace ChatGPTProxyTray
     {
         [DllImport("user32.dll")] internal static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] internal static extern bool ShowWindowAsync(IntPtr window, int command);
+        [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct StartupInfo
+        {
+            public int Size;
+            public string Reserved, Desktop, Title;
+            public int X, Y, XSize, YSize, XChars, YChars, FillAttribute, Flags;
+            public short ShowWindow, ReservedSize;
+            public IntPtr ReservedPointer, StandardInput, StandardOutput, StandardError;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ProcessInformation { public IntPtr Process, Thread; public int ProcessId, ThreadId; }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateProcess(string application, StringBuilder commandLine, IntPtr processAttributes,
+            IntPtr threadAttributes, bool inheritHandles, uint creationFlags, IntPtr environment,
+            string workingDirectory, ref StartupInfo startupInfo, out ProcessInformation processInformation);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+
+        internal static Process StartMinimized(ProcessStartInfo info)
+        {
+            // .NET Framework ignores WindowStyle when UseShellExecute=false. Supply both
+            // the private environment and STARTUPINFO directly to CreateProcessW instead.
+            string[] keys = info.EnvironmentVariables.Keys.Cast<string>().OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
+            StringBuilder block = new StringBuilder();
+            foreach (string key in keys) block.Append(key).Append('=').Append(info.EnvironmentVariables[key]).Append('\0');
+            block.Append('\0');
+            IntPtr environment = Marshal.StringToHGlobalUni(block.ToString());
+            ProcessInformation created = new ProcessInformation();
+            try
+            {
+                StartupInfo startup = new StartupInfo { Size = Marshal.SizeOf(typeof(StartupInfo)), Flags = 1, ShowWindow = 7 };
+                StringBuilder arguments = new StringBuilder("\"" + info.FileName + "\"");
+                if (!string.IsNullOrWhiteSpace(info.Arguments)) arguments.Append(' ').Append(info.Arguments);
+                if (!CreateProcess(info.FileName, arguments, IntPtr.Zero, IntPtr.Zero, false, 0x400, environment,
+                    info.WorkingDirectory, ref startup, out created))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                return Process.GetProcessById(created.ProcessId);
+            }
+            finally
+            {
+                if (created.Thread != IntPtr.Zero) CloseHandle(created.Thread);
+                if (created.Process != IntPtr.Zero) CloseHandle(created.Process);
+                Marshal.FreeHGlobal(environment);
+            }
+        }
     }
     static class Program
     {
