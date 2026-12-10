@@ -16,7 +16,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("ChatGPT 独立代理托盘工具")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace ChatGPTProxyTray
 {
@@ -27,6 +27,7 @@ namespace ChatGPTProxyTray
         public long StartTicks;
         public string ProxyUrl;
         public string Executable;
+        public long WindowHandle;
     }
     public class AppInfo
     {
@@ -41,9 +42,10 @@ namespace ChatGPTProxyTray
         public bool PortReady;
         public bool StartupEnabled;
         public bool GlobalProxy;
+        public bool InTray;
         public List<AppInfo> Apps = new List<AppInfo>();
         public LaunchRecord Managed;
-        public string GptText { get { return Apps.Count == 0 ? "未运行" : "已运行 · " + Apps.Count + " 个进程"; } }
+        public string GptText { get { return Apps.Count == 0 ? "未运行" : (InTray ? "已在托盘运行 · " : "已运行 · ") + Apps.Count + " 个进程"; } }
         public string ProxyText
         {
             get
@@ -138,6 +140,8 @@ namespace ChatGPTProxyTray
             result.Apps = GetApps();
             LaunchRecord record = Read<LaunchRecord>("launch-state.json");
             if (result.Apps.Any(a => Matches(record, a))) result.Managed = record;
+            result.InTray = result.Managed != null && record.WindowHandle != 0 &&
+                Native.IsOwnedWindow(new IntPtr(record.WindowHandle), record.Pid) && !Native.IsWindowVisible(new IntPtr(record.WindowHandle));
             result.StartupEnabled = File.Exists(StartupLink);
             string[] names = { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" };
             result.GlobalProxy = names.Any(n => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.User)) ||
@@ -161,7 +165,7 @@ namespace ChatGPTProxyTray
             ProcessStartInfo info = AppStartInfo(executable, proxyUrl, background);
             return background ? Native.StartMinimized(info) : Process.Start(info);
         }
-        public static async Task<bool> MinimizeStartupWindow(LaunchRecord record, CancellationToken cancellation)
+        public static async Task<bool> HideStartupWindowToTray(LaunchRecord record, CancellationToken cancellation)
         {
             Stopwatch watch = Stopwatch.StartNew();
             while (watch.Elapsed.TotalSeconds < 45 && !cancellation.IsCancellationRequested)
@@ -176,9 +180,18 @@ namespace ChatGPTProxyTray
                         IntPtr handle = process.MainWindowHandle;
                         if (handle != IntPtr.Zero && Native.IsWindowVisible(handle))
                         {
-                            if (!Native.IsIconic(handle)) Native.ShowWindowAsync(handle, 7); // SW_SHOWMINNOACTIVE
+                            // Hide only the newly launched main window. Do not send WM_CLOSE:
+                            // an application version or preference could turn that into Quit.
+                            if (cancellation.IsCancellationRequested) return false;
+                            Native.ShowWindowAsync(handle, 0); // SW_HIDE: removes the running taskbar button too.
                             await Task.Delay(100, cancellation);
-                            if (Native.IsIconic(handle)) return true;
+                            if (Native.IsOwnedWindow(handle, record.Pid) && !Native.IsWindowVisible(handle) && !process.HasExited)
+                            {
+                                record.WindowHandle = handle.ToInt64();
+                                return true;
+                            }
+                            // A user who restores the window during this check keeps control.
+                            return false;
                         }
                     }
                     await Task.Delay(100, cancellation);
@@ -189,6 +202,26 @@ namespace ChatGPTProxyTray
                 catch (System.ComponentModel.Win32Exception) { return false; }
             }
             return false;
+        }
+        public static bool RestoreAppWindow(AppInfo app, LaunchRecord record)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById(app.Pid))
+                {
+                    if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != app.StartTicks ||
+                        !string.Equals(process.MainModule.FileName, app.Executable, StringComparison.OrdinalIgnoreCase)) return false;
+                    IntPtr handle = record != null && Matches(record, app) && record.WindowHandle != 0 ? new IntPtr(record.WindowHandle) : app.Window;
+                    if (!Native.IsOwnedWindow(handle, app.Pid)) handle = Native.FindAppWindow(app.Pid);
+                    if (handle == IntPtr.Zero) return false;
+                    Native.ShowWindow(handle, 9); // SW_RESTORE also reveals hidden windows.
+                    Native.SetForegroundWindow(handle);
+                    return true;
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
         }
         public static string ResolveApp()
         {
@@ -240,7 +273,7 @@ namespace ChatGPTProxyTray
         }
         public static void SetStartup(bool enabled)
         {
-            if (enabled) SetShortcut(StartupLink, "--autostart", "登录后运行代理托盘工具，等待 FlClash 就绪并最小化启动 ChatGPT");
+            if (enabled) SetShortcut(StartupLink, "--autostart", "登录后运行代理托盘工具，等待 FlClash 就绪并将 ChatGPT 收起到托盘");
             else if (File.Exists(StartupLink)) File.Delete(StartupLink);
         }
         public static async Task<string> CheckInternet(string proxyUrl)
@@ -338,7 +371,7 @@ namespace ChatGPTProxyTray
             proxy.ForeColor = s.Apps.Count > 0 && s.Managed == null ? Color.FromArgb(154, 95, 0) : Color.FromArgb(32, 49, 66);
             port.Text = s.PortReady ? "可连接 · " + s.ProxyUrl : "未就绪 · " + s.ProxyUrl;
             port.ForeColor = s.PortReady ? Color.FromArgb(16, 120, 103) : Color.FromArgb(174, 60, 52);
-            startup.Text = s.StartupEnabled ? "已启用 · 登录后最小化启动 GPT" : "未启用";
+            startup.Text = s.StartupEnabled ? "已启用 · 登录后启动 GPT 并收起到托盘" : "未启用";
             globals.Text = s.GlobalProxy ? "检测到全局变量，其他应用可能受影响" : "未设置 · 本工具仅给 GPT 传入代理";
             globals.ForeColor = s.GlobalProxy ? Color.FromArgb(154, 95, 0) : Color.DimGray;
             note.Text = action;
@@ -359,7 +392,7 @@ namespace ChatGPTProxyTray
         Settings settings = Core.LoadSettings();
         Snapshot snapshot = new Snapshot { ProxyUrl = Core.Proxy(Core.LoadSettings()) };
         bool refreshing, launching, exiting, testing;
-        CancellationTokenSource startupMinimizer;
+        CancellationTokenSource startupTrayHider;
         string actionText = "关闭此窗口后继续驻留托盘。";
 
         public TrayContext(bool autostart, bool launchNow, bool show)
@@ -377,7 +410,7 @@ namespace ChatGPTProxyTray
             menu.Items.Add("查看详细状态", null, delegate { ShowStatus(); });
             menu.Items.Add("检测 OpenAI 连接", null, delegate { CheckInternet(); });
             menu.Items.Add("设置代理端口…", null, delegate { ConfigurePort(); });
-            startupItem = new ToolStripMenuItem("登录后启动工具并最小化打开 GPT");
+            startupItem = new ToolStripMenuItem("登录后启动工具并将 GPT 收起到托盘");
             startupItem.Click += delegate
             {
                 try { Core.SetStartup(!File.Exists(Core.StartupLink)); RefreshStatus(); }
@@ -445,7 +478,7 @@ namespace ChatGPTProxyTray
         }
         async void StartChatGpt(bool automatic)
         {
-            if (!automatic && startupMinimizer != null) startupMinimizer.Cancel();
+            if (!automatic && startupTrayHider != null) startupTrayHider.Cancel();
             if (launching || exiting) return;
             launching = true;
             try
@@ -459,8 +492,13 @@ namespace ChatGPTProxyTray
                     actionText = managed ? "ChatGPT 已运行，已保留原实例。" : "ChatGPT 已运行，无法确认本次代理设置；完全退出后再从本工具打开。";
                     if (!automatic)
                     {
-                        IntPtr h = apps.Select(a => a.Window).FirstOrDefault(w => w != IntPtr.Zero);
-                        if (h != IntPtr.Zero) { Native.ShowWindow(h, 9); Native.SetForegroundWindow(h); }
+                        bool restored = apps.OrderByDescending(a => Core.Matches(record, a)).Any(a => Core.RestoreAppWindow(a, record));
+                        if (!restored)
+                        {
+                            // The app may have destroyed its last window while keeping its tray.
+                            // Its normal second-instance handler recreates/reveals the window.
+                            using (Process activation = Process.Start(Core.AppStartInfo(apps[0].Executable, Core.Proxy(settings)))) { }
+                        }
                         if (!managed) MessageBox.Show(actionText, "ChatGPT 独立代理", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     Core.Log(managed ? "Existing managed instance retained." : "Existing external instance retained; proxy settings unknown.");
@@ -493,9 +531,9 @@ namespace ChatGPTProxyTray
                 {
                     LaunchRecord record = new LaunchRecord { Pid = app.Id, StartTicks = app.StartTime.ToUniversalTime().Ticks, Executable = executable, ProxyUrl = proxyUrl };
                     Core.Save("launch-state.json", record);
-                    Core.Log("ChatGPT launched. PID=" + record.Pid + " proxy=" + proxyUrl + " minimized=" + automatic);
-                    actionText = automatic ? "已设置代理，正在最小化启动 ChatGPT。" : "已为 ChatGPT 设置代理并发出启动请求。";
-                    if (automatic) MinimizeNewStartup(record);
+                    Core.Log("ChatGPT launched. PID=" + record.Pid + " proxy=" + proxyUrl + " trayStartup=" + automatic);
+                    actionText = automatic ? "已设置代理，正在将 ChatGPT 收起到托盘。" : "已为 ChatGPT 设置代理并发出启动请求。";
+                    if (automatic) HideNewStartupToTray(record);
                 }
                 await Task.Delay(1500);
                 if (!exiting && (await Task.Run(() => Core.GetApps())).Count == 0)
@@ -504,22 +542,24 @@ namespace ChatGPTProxyTray
             catch (Exception error) { Fail(error.Message, !automatic); }
             finally { launching = false; if (!exiting) { PaintStatus(); RefreshStatus(); } }
         }
-        async void MinimizeNewStartup(LaunchRecord record)
+        async void HideNewStartupToTray(LaunchRecord record)
         {
             CancellationTokenSource source = new CancellationTokenSource();
-            startupMinimizer = source;
+            startupTrayHider = source;
             try
             {
-                bool minimized = await Core.MinimizeStartupWindow(record, source.Token);
+                bool hidden = await Core.HideStartupWindowToTray(record, source.Token);
                 if (exiting || source.IsCancellationRequested) return;
-                actionText = minimized ? "ChatGPT 已带代理最小化启动，可从托盘菜单打开。" : "ChatGPT 已发出启动请求，未确认窗口最小化；可查看当前运行状态。";
-                Core.Log("Startup window minimized=" + minimized + " PID=" + record.Pid);
+                if (hidden) Core.Save("launch-state.json", record);
+                actionText = hidden ? "ChatGPT 已带代理收起到托盘，任务栏不保留运行窗口。" : "ChatGPT 已发出启动请求，未确认收起到托盘；可查看当前运行状态。";
+                Core.Log("Startup window hidden to tray=" + hidden + " PID=" + record.Pid);
                 PaintStatus();
+                RefreshStatus();
             }
-            catch (Exception error) { Core.Log("Startup minimization failed: " + error.Message); }
+            catch (Exception error) { Core.Log("Startup tray hiding failed: " + error.Message); }
             finally
             {
-                if (startupMinimizer == source) startupMinimizer = null;
+                if (startupTrayHider == source) startupTrayHider = null;
                 source.Dispose();
             }
         }
@@ -573,7 +613,7 @@ namespace ChatGPTProxyTray
         protected override void ExitThreadCore()
         {
             exiting = true;
-            if (startupMinimizer != null) startupMinimizer.Cancel();
+            if (startupTrayHider != null) startupTrayHider.Cancel();
             timer.Stop(); timer.Dispose();
             foreach (RegisteredWaitHandle listener in listeners) listener.Unregister(null);
             launchEvent.Dispose(); showEvent.Dispose(); quitEvent.Dispose();
@@ -591,6 +631,37 @@ namespace ChatGPTProxyTray
         [DllImport("user32.dll")] internal static extern bool ShowWindowAsync(IntPtr window, int command);
         [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint command);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr window);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+        delegate bool EnumWindowsCallback(IntPtr window, IntPtr parameter);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr parameter);
+
+        internal static bool IsOwnedWindow(IntPtr window, int processId)
+        {
+            if (window == IntPtr.Zero || !IsWindow(window)) return false;
+            uint actualId; GetWindowThreadProcessId(window, out actualId);
+            return actualId == (uint)processId;
+        }
+        internal static IntPtr FindAppWindow(int processId)
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr window, IntPtr parameter)
+            {
+                if (!IsOwnedWindow(window, processId) || GetWindow(window, 4) != IntPtr.Zero || GetWindowTextLength(window) == 0) return true;
+                StringBuilder name = new StringBuilder(256);
+                GetClassName(window, name, name.Capacity);
+                // Skip IME and message helper windows. Include WinForms for the test fixture.
+                if (!name.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal) &&
+                    !name.ToString().StartsWith("WindowsForms10.Window.", StringComparison.Ordinal)) return true;
+                if (IsWindowVisible(window)) { found = window; return false; }
+                if (found == IntPtr.Zero) found = window;
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct StartupInfo
@@ -649,7 +720,7 @@ namespace ChatGPTProxyTray
                 try
                 {
                     Snapshot s = Core.Inspect(Core.LoadSettings());
-                    File.WriteAllText(args[1], Core.Json.Serialize(new { s.ProxyUrl, s.PortReady, s.StartupEnabled, s.GlobalProxy, AppCount = s.Apps.Count, s.GptText, s.ProxyText, ManagedPid = s.Managed == null ? 0 : s.Managed.Pid, Executable = Core.ResolveApp() }), Encoding.UTF8);
+                    File.WriteAllText(args[1], Core.Json.Serialize(new { s.ProxyUrl, s.PortReady, s.StartupEnabled, s.GlobalProxy, s.InTray, AppCount = s.Apps.Count, s.GptText, s.ProxyText, ManagedPid = s.Managed == null ? 0 : s.Managed.Pid, Executable = Core.ResolveApp() }), Encoding.UTF8);
                     return 0;
                 }
                 catch (Exception error) { Core.Log(error.ToString()); return 1; }
